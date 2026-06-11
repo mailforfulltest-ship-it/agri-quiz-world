@@ -1,0 +1,162 @@
+import { getBotConfig } from "./env";
+import type { BotGroup, LiveSession, Quiz, UserState } from "./types";
+
+type MongoClientLike = {
+  db(name: string): DbLike;
+};
+
+type DbLike = {
+  collection<T extends DocumentLike>(name: string): CollectionLike<T>;
+};
+
+type CollectionLike<T extends DocumentLike> = {
+  findOne(filter: DocumentLike, options?: DocumentLike): Promise<T | null>;
+  updateOne(filter: DocumentLike, update: DocumentLike, options?: DocumentLike): Promise<unknown>;
+  deleteOne(filter: DocumentLike): Promise<unknown>;
+  find(filter: DocumentLike, options?: DocumentLike): {
+    sort(sort: DocumentLike): { toArray(): Promise<T[]> };
+    toArray(): Promise<T[]>;
+  };
+};
+
+let clientPromise: Promise<MongoClientLike> | null = null;
+
+function createMemoryStore() {
+  const states = new Map<number, UserState>();
+  const groups = new Map<number, BotGroup>();
+  const quizzes = new Map<string, Quiz>();
+  const sessions = new Map<string, LiveSession>();
+
+  return {
+    async getState(telegramId: number) {
+      return states.get(telegramId) || null;
+    },
+    async setState(state: UserState) {
+      states.set(state.telegramId, state);
+    },
+    async clearState(telegramId: number) {
+      states.delete(telegramId);
+    },
+    async saveGroup(group: BotGroup) {
+      groups.set(group.chatId, group);
+    },
+    async listGroups(ownerTelegramId: number) {
+      return [...groups.values()].filter((group) => group.ownerTelegramId === ownerTelegramId);
+    },
+    async getGroup(chatId: number) {
+      return groups.get(chatId) || null;
+    },
+    async saveQuiz(quiz: Quiz) {
+      quizzes.set(quiz.id, quiz);
+    },
+    async findQuizByTitle(ownerTelegramId: number, title: string) {
+      const normalized = title.trim().toLowerCase();
+      return (
+        [...quizzes.values()].find(
+          (quiz) =>
+            quiz.ownerTelegramId === ownerTelegramId &&
+            quiz.title.trim().toLowerCase().includes(normalized)
+        ) || null
+      );
+    },
+    async listQuizzes(ownerTelegramId: number) {
+      return [...quizzes.values()].filter((quiz) => quiz.ownerTelegramId === ownerTelegramId);
+    },
+    async getQuiz(quizId: string) {
+      return quizzes.get(quizId) || null;
+    },
+    async saveLiveSession(session: LiveSession) {
+      sessions.set(session.id, session);
+    },
+    async getLiveSession(sessionId: string) {
+      return sessions.get(sessionId) || null;
+    }
+  };
+}
+
+async function getDb(): Promise<DbLike | null> {
+  const { mongoUri, mongoDbName } = getBotConfig();
+  if (!mongoUri) return null;
+  try {
+    if (!clientPromise) {
+      clientPromise = importMongoClient().then((MongoClient) => new MongoClient(mongoUri).connect());
+    }
+    return (await clientPromise).db(mongoDbName);
+  } catch {
+    clientPromise = null;
+    return null;
+  }
+}
+
+async function collection<T extends DocumentLike>(name: string): Promise<CollectionLike<T> | null> {
+  const db = await getDb();
+  return db ? db.collection<T>(name) : null;
+}
+
+type DocumentLike = Record<string, unknown>;
+
+const memoryStore = createMemoryStore();
+
+export async function getBotStore() {
+  const states = await collection<UserState & DocumentLike>("bot_user_states");
+  if (!states) return memoryStore;
+
+  const groups = await collection<BotGroup & DocumentLike>("bot_groups");
+  const quizzes = await collection<Quiz & DocumentLike>("bot_quizzes");
+  const sessions = await collection<LiveSession & DocumentLike>("bot_live_sessions");
+  if (!groups || !quizzes || !sessions) return memoryStore;
+
+  return {
+    async getState(telegramId: number) {
+      return states.findOne({ telegramId }, { projection: { _id: 0 } });
+    },
+    async setState(state: UserState) {
+      await states.updateOne({ telegramId: state.telegramId }, { $set: state }, { upsert: true });
+    },
+    async clearState(telegramId: number) {
+      await states.deleteOne({ telegramId });
+    },
+    async saveGroup(group: BotGroup) {
+      await groups.updateOne({ chatId: group.chatId }, { $set: group }, { upsert: true });
+    },
+    async listGroups(ownerTelegramId: number) {
+      return groups.find({ ownerTelegramId }, { projection: { _id: 0 } }).toArray();
+    },
+    async getGroup(chatId: number) {
+      return groups.findOne({ chatId }, { projection: { _id: 0 } });
+    },
+    async saveQuiz(quiz: Quiz) {
+      await quizzes.updateOne({ id: quiz.id }, { $set: quiz }, { upsert: true });
+    },
+    async findQuizByTitle(ownerTelegramId: number, title: string) {
+      return quizzes.findOne(
+        { ownerTelegramId, title: { $regex: escapeRegex(title.trim()), $options: "i" } },
+        { projection: { _id: 0 } }
+      );
+    },
+    async listQuizzes(ownerTelegramId: number) {
+      return quizzes.find({ ownerTelegramId }, { projection: { _id: 0 } }).sort({ createdAt: -1 }).toArray();
+    },
+    async getQuiz(quizId: string) {
+      return quizzes.findOne({ id: quizId }, { projection: { _id: 0 } });
+    },
+    async saveLiveSession(session: LiveSession) {
+      await sessions.updateOne({ id: session.id }, { $set: session }, { upsert: true });
+    },
+    async getLiveSession(sessionId: string) {
+      return sessions.findOne({ id: sessionId }, { projection: { _id: 0 } });
+    }
+  };
+}
+
+function escapeRegex(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+async function importMongoClient(): Promise<new (uri: string) => { connect(): Promise<MongoClientLike> }> {
+  const importer = new Function("specifier", "return import(specifier)") as (
+    specifier: string
+  ) => Promise<{ MongoClient: new (uri: string) => { connect(): Promise<MongoClientLike> } }>;
+  const module = await importer("mongodb");
+  return module.MongoClient;
+}
