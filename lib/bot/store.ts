@@ -1,5 +1,5 @@
 import { getBotConfig } from "./env";
-import type { BotGroup, LiveSession, Quiz, UserState } from "./types";
+import type { BotGroup, LiveSession, Quiz, TestbookImportJob, UserState } from "./types";
 
 type MongoClientLike = {
   db(name: string): DbLike;
@@ -26,6 +26,7 @@ function createMemoryStore() {
   const groups = new Map<number, BotGroup>();
   const quizzes = new Map<string, Quiz>();
   const sessions = new Map<string, LiveSession>();
+  const importJobs = new Map<string, TestbookImportJob>();
 
   return {
     async getState(telegramId: number) {
@@ -70,6 +71,32 @@ function createMemoryStore() {
     },
     async getLiveSession(sessionId: string) {
       return sessions.get(sessionId) || null;
+    },
+    async findActiveSessionByChat(chatId: number) {
+      return (
+        [...sessions.values()].find(
+          (session) => session.chatId === chatId && ["queued", "running", "paused"].includes(session.status)
+        ) || null
+      );
+    },
+    async findSessionByPollId(pollId: string) {
+      return [...sessions.values()].find((session) => Boolean(session.pollMap?.[pollId])) || null;
+    },
+    async saveImportJob(job: TestbookImportJob) {
+      importJobs.set(job.id, job);
+    },
+    async getImportJob(jobId: string) {
+      return importJobs.get(jobId) || null;
+    },
+    async listImportJobs(ownerTelegramId: number) {
+      return [...importJobs.values()].filter((job) => job.ownerTelegramId === ownerTelegramId);
+    },
+    async findNextRunnableImportJob(nowIso: string) {
+      return (
+        [...importJobs.values()]
+          .filter((job) => job.status === "queued" && job.schedule.startAt <= nowIso)
+          .sort((a, b) => a.schedule.startAt.localeCompare(b.schedule.startAt))[0] || null
+      );
     }
   };
 }
@@ -104,7 +131,8 @@ export async function getBotStore() {
   const groups = await collection<BotGroup & DocumentLike>("bot_groups");
   const quizzes = await collection<Quiz & DocumentLike>("bot_quizzes");
   const sessions = await collection<LiveSession & DocumentLike>("bot_live_sessions");
-  if (!groups || !quizzes || !sessions) return memoryStore;
+  const importJobs = await collection<TestbookImportJob & DocumentLike>("bot_testbook_import_jobs");
+  if (!groups || !quizzes || !sessions || !importJobs) return memoryStore;
 
   return {
     async getState(telegramId: number) {
@@ -145,6 +173,34 @@ export async function getBotStore() {
     },
     async getLiveSession(sessionId: string) {
       return sessions.findOne({ id: sessionId }, { projection: { _id: 0 } });
+    },
+    async findActiveSessionByChat(chatId: number) {
+      return sessions.findOne(
+        { chatId, status: { $in: ["queued", "running", "paused"] } },
+        { projection: { _id: 0 } }
+      );
+    },
+    async findSessionByPollId(pollId: string) {
+      const key = `pollMap.${pollId}`;
+      return sessions.findOne({ [key]: { $exists: true } }, { projection: { _id: 0 } });
+    },
+    async saveImportJob(job: TestbookImportJob) {
+      await importJobs.updateOne({ id: job.id }, { $set: job }, { upsert: true });
+    },
+    async getImportJob(jobId: string) {
+      return importJobs.findOne({ id: jobId }, { projection: { _id: 0 } });
+    },
+    async listImportJobs(ownerTelegramId: number) {
+      return importJobs
+        .find({ ownerTelegramId }, { projection: { _id: 0 } })
+        .sort({ createdAt: -1 })
+        .toArray();
+    },
+    async findNextRunnableImportJob(nowIso: string) {
+      return importJobs.findOne(
+        { status: "queued", "schedule.startAt": { $lte: nowIso } },
+        { projection: { _id: 0 }, sort: { "schedule.startAt": 1 } }
+      );
     }
   };
 }

@@ -63,7 +63,7 @@ export async function sendQuizPoll(
   openPeriod: number,
   explanation?: string
 ) {
-  return telegramApi("sendPoll", {
+  return telegramApi<{ poll: { id: string } }>("sendPoll", {
     chat_id: chatId,
     question,
     options,

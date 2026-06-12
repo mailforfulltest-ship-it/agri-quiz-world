@@ -9,6 +9,10 @@ export type BotMode =
   | "testbook_mode"
   | "testbook_group"
   | "testbook_timer"
+  | "testbook_queue_exam"
+  | "testbook_queue_section"
+  | "testbook_queue_count"
+  | "testbook_queue_schedule"
   | "ai_menu"
   | "ai_exam"
   | "ai_subject"
@@ -75,6 +79,26 @@ export type LiveSession = {
   status: "queued" | "running" | "paused" | "finished" | "stopped";
   currentQuestionIndex: number;
   scores: Record<string, { name: string; correct: number; total: number }>;
+  pollMap?: Record<string, { questionIndex: number; correctOptionId: number }>;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type TestbookImportJob = {
+  id: string;
+  ownerTelegramId: number;
+  exam: string;
+  section: string;
+  requestedCount: number;
+  importedCount: number;
+  status: "queued" | "running" | "paused" | "completed" | "failed" | "cancelled";
+  schedule: {
+    startAt: string;
+    minIntervalMinutes: number;
+    maxPerRun: number;
+  };
+  sourceMode: "authorized_export" | "attempted_url" | "manual_selection";
+  lastError?: string;
   createdAt: string;
   updatedAt: string;
 };
@@ -105,10 +129,21 @@ export type TelegramCallbackQuery = {
   };
 };
 
+export type TelegramPollAnswer = {
+  poll_id: string;
+  user: {
+    id: number;
+    first_name?: string;
+    username?: string;
+  };
+  option_ids: number[];
+};
+
 export type TelegramUpdate = {
   update_id: number;
   message?: TelegramMessage;
   callback_query?: TelegramCallbackQuery;
+  poll_answer?: TelegramPollAnswer;
 };
 
 export type InlineKeyboardButton = {

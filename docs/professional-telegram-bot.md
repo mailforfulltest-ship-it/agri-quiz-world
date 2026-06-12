@@ -81,6 +81,12 @@ curl -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setWebhook" \
 - `/addgroup`
 - `/mygroups`
 - `/testbook`
+- `/testbookqueue`
+- `/importstatus`
+- `/runimport`
+- `/pauseimport`
+- `/resumeimport`
+- `/cancelimport`
 - `/starttest`
 - `/ai`
 - `/fullpaper`
@@ -91,6 +97,40 @@ curl -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setWebhook" \
 - `/settings`
 - `/groupsettings`
 - `/cancel`
+
+## Safe Testbook Queue
+
+Use `/testbookqueue` for large batches such as 25 English tests, 25 Reasoning tests, and 10 full-length tests.
+
+The queue stores jobs with:
+
+- exam
+- section
+- requested test count
+- imported count
+- status
+- next run time
+- minimum interval between runs
+
+Commands:
+
+```text
+/testbookqueue
+/importstatus
+/runimport
+/pauseimport job_id
+/resumeimport job_id
+/cancelimport job_id
+```
+
+For automation, call:
+
+```text
+POST /api/bot/import-tick
+Authorization: Bearer WEBHOOK_SECRET
+```
+
+This endpoint processes only one due import job tick at a time. It is intentionally conservative for stability and compliance. It does not bypass paywalls, CAPTCHA, login protections, or platform security restrictions.
 
 ## Next Hardening Tasks
 

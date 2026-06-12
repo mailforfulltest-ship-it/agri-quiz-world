@@ -4,7 +4,7 @@ services:
     env: node
     plan: starter
     buildCommand: pnpm install --no-frozen-lockfile && pnpm run build
-    startCommand: pnpm run start
+    startCommand: pnpm exec next start -H 0.0.0.0 -p $PORT
     healthCheckPath: /api/bot/health
     envVars:
       - key: NODE_ENV

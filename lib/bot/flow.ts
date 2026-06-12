@@ -1,14 +1,19 @@
 import { generateAiQuiz } from "./ai";
 import { isAdmin } from "./env";
 import { buildQuizHtml, buildSimplePdf } from "./exports";
+import { createTestbookImportJob, formatImportJob, parseScheduleChoice, processDueImportJob } from "./import-queue";
 import { getBotStore } from "./store";
 import { answerCallbackQuery, sendDocument, sendMessage, sendQuizPoll } from "./telegram";
 import { importTestbookQuiz } from "./testbook";
-import type { BotGroup, LiveSession, Quiz, TelegramCallbackQuery, TelegramMessage, TelegramUpdate, UserState } from "./types";
+import type { BotGroup, LiveSession, Quiz, TelegramCallbackQuery, TelegramMessage, TelegramPollAnswer, TelegramUpdate, UserState } from "./types";
 
 const activeTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 export async function handleTelegramUpdate(update: TelegramUpdate) {
+  if (update.poll_answer) {
+    await handlePollAnswer(update.poll_answer);
+    return;
+  }
   if (update.callback_query) {
     await handleCallback(update.callback_query);
     return;
@@ -74,6 +79,42 @@ async function handleMessage(message: TelegramMessage) {
           [{ text: "Save to Question Bank", callback_data: "mode:save" }]
         ]
       }
+    );
+    return;
+  }
+
+  if (state.mode === "testbook_queue_exam") {
+    await store.setState(updateState(userId, "testbook_queue_section", { exam: text }));
+    await sendMessage(message.chat.id, "Section/subject name bhejiye. Example: English, Reasoning, Quantitative Aptitude, Full Length");
+    return;
+  }
+
+  if (state.mode === "testbook_queue_section") {
+    await store.setState(updateState(userId, "testbook_queue_count", { ...state.data, section: text }));
+    await sendMessage(message.chat.id, "Kitne tests queue me add karne hain? Example: 25");
+    return;
+  }
+
+  if (state.mode === "testbook_queue_count") {
+    const requestedCount = Math.max(1, Math.min(Number(text) || 1, 100));
+    await store.setState(updateState(userId, "testbook_queue_schedule", { ...state.data, requestedCount }));
+    await sendMessage(message.chat.id, "Schedule bhejiye: <b>now</b> ya <b>11 PM</b> ya date/time.");
+    return;
+  }
+
+  if (state.mode === "testbook_queue_schedule") {
+    const job = createTestbookImportJob({
+      ownerTelegramId: userId,
+      exam: String(state.data.exam || "Exam"),
+      section: String(state.data.section || "General"),
+      requestedCount: Number(state.data.requestedCount || 1),
+      startAt: parseScheduleChoice(text)
+    });
+    await store.saveImportJob(job);
+    await store.clearState(userId);
+    await sendMessage(
+      message.chat.id,
+      `Import queue created.\n\n${formatImportJob(job)}\n\nUse /runimport to process due jobs, /importstatus to check, /pauseimport job_id to pause.`
     );
     return;
   }
@@ -168,6 +209,46 @@ async function handleCommand(message: TelegramMessage, command: string, fullText
     return;
   }
 
+  if (command === "/testbookqueue") {
+    await store.setState(updateState(userId, "testbook_queue_exam", {}));
+    await sendMessage(message.chat.id, "Safe Testbook queue ON. Exam name bhejiye.");
+    return;
+  }
+
+  if (command === "/importstatus") {
+    const jobs = await store.listImportJobs(userId);
+    await sendMessage(
+      message.chat.id,
+      jobs.length ? jobs.slice(0, 10).map(formatImportJob).join("\n\n") : "Abhi koi Testbook import job nahi hai."
+    );
+    return;
+  }
+
+  if (command === "/runimport") {
+    const result = await processDueImportJob(store);
+    await sendMessage(message.chat.id, result ? `Import tick complete:\n\n${formatImportJob(result)}` : "Abhi koi due import job nahi hai.");
+    return;
+  }
+
+  if (command === "/pauseimport" || command === "/resumeimport" || command === "/cancelimport") {
+    const jobId = fullText.replace(/^\/(pauseimport|resumeimport|cancelimport)/i, "").trim();
+    if (!jobId) {
+      await sendMessage(message.chat.id, `Usage: ${command} job_id`);
+      return;
+    }
+    const job = await store.getImportJob(jobId);
+    if (!job || job.ownerTelegramId !== userId) {
+      await sendMessage(message.chat.id, "Import job nahi mila.");
+      return;
+    }
+    const status =
+      command === "/pauseimport" ? ("paused" as const) : command === "/resumeimport" ? ("queued" as const) : ("cancelled" as const);
+    const updated = { ...job, status, updatedAt: new Date().toISOString() };
+    await store.saveImportJob(updated);
+    await sendMessage(message.chat.id, `Updated:\n\n${formatImportJob(updated)}`);
+    return;
+  }
+
   if (command === "/starttest") {
     const title = fullText.replace(/^\/starttest/i, "").trim();
     if (title) {
@@ -205,6 +286,16 @@ async function handleCommand(message: TelegramMessage, command: string, fullText
     return;
   }
 
+  if (command === "/leaderboard") {
+    const active = await store.findActiveSessionByChat(message.chat.id);
+    if (!active) {
+      await sendMessage(message.chat.id, "Is chat me koi active live test nahi mila.");
+      return;
+    }
+    await sendMessage(message.chat.id, buildLeaderboard(active));
+    return;
+  }
+
   if (command === "/html" || command === "/pdf") {
     const query = fullText.replace(/^\/(html|pdf)/i, "").trim();
     if (!query) {
@@ -217,6 +308,45 @@ async function handleCommand(message: TelegramMessage, command: string, fullText
       return;
     }
     await deliverExport(message.chat.id, quiz, command === "/html" ? "html" : "pdf");
+    return;
+  }
+
+  if (["/pause", "/resume", "/stop", "/fast", "/slow"].includes(command)) {
+    const active = await store.findActiveSessionByChat(message.chat.id);
+    if (!active) {
+      await sendMessage(message.chat.id, "Is group me koi active live test nahi mila.");
+      return;
+    }
+    const timer = activeTimers.get(active.id);
+    if (command === "/pause") {
+      if (timer) clearTimeout(timer);
+      activeTimers.delete(active.id);
+      await store.saveLiveSession({ ...active, status: "paused", updatedAt: new Date().toISOString() });
+      await sendMessage(message.chat.id, "Live test paused.");
+      return;
+    }
+    if (command === "/resume") {
+      const quiz = await store.getQuiz(active.quizId);
+      if (!quiz) {
+        await sendMessage(message.chat.id, "Quiz data nahi mila.");
+        return;
+      }
+      const resumed = { ...active, status: "running" as const, updatedAt: new Date().toISOString() };
+      await store.saveLiveSession(resumed);
+      await sendMessage(message.chat.id, "Live test resumed.");
+      await sendQuestionAndScheduleNext(resumed, quiz);
+      return;
+    }
+    if (command === "/stop") {
+      if (timer) clearTimeout(timer);
+      activeTimers.delete(active.id);
+      await store.saveLiveSession({ ...active, status: "stopped", updatedAt: new Date().toISOString() });
+      await sendMessage(message.chat.id, `Live test stopped.\n\n${buildLeaderboard(active)}`);
+      return;
+    }
+    const nextTimer = command === "/fast" ? Math.max(5, active.timerSeconds - 5) : Math.min(600, active.timerSeconds + 5);
+    await store.saveLiveSession({ ...active, timerSeconds: nextTimer, updatedAt: new Date().toISOString() });
+    await sendMessage(message.chat.id, `Timer updated: ${nextTimer}s. Ye next question se apply hoga.`);
     return;
   }
 
@@ -321,6 +451,36 @@ async function handleCallback(callback: TelegramCallbackQuery) {
   }
 }
 
+async function handlePollAnswer(answer: TelegramPollAnswer) {
+  const store = await getBotStore();
+  const session = await store.findSessionByPollId(answer.poll_id);
+  if (!session || session.status === "finished" || session.status === "stopped") return;
+  const mapping = session.pollMap?.[answer.poll_id];
+  if (!mapping) return;
+
+  const key = String(answer.user.id);
+  const previous = session.scores[key] || {
+    name: answer.user.username ? `@${answer.user.username}` : answer.user.first_name || `User ${answer.user.id}`,
+    correct: 0,
+    total: 0
+  };
+  const selected = answer.option_ids[0];
+  const isCorrect = selected === mapping.correctOptionId;
+  const updated: LiveSession = {
+    ...session,
+    scores: {
+      ...session.scores,
+      [key]: {
+        name: previous.name,
+        correct: previous.correct + (isCorrect ? 1 : 0),
+        total: previous.total + 1
+      }
+    },
+    updatedAt: new Date().toISOString()
+  };
+  await store.saveLiveSession(updated);
+}
+
 async function askGroupSelection(ownerTelegramId: number, chatId: number, text: string) {
   const store = await getBotStore();
   const groups = await store.listGroups(ownerTelegramId);
@@ -352,6 +512,12 @@ async function askTimer(chatId: number) {
 }
 
 async function startLiveQuiz(quiz: Quiz, chatId: number, timerSeconds: number) {
+  const store = await getBotStore();
+  const existing = await store.findActiveSessionByChat(chatId);
+  if (existing) {
+    await sendMessage(chatId, `Already running/paused test: <b>${escapeHtml(existing.title)}</b>\nUse /stop or /pause first.`);
+    return;
+  }
   const now = new Date().toISOString();
   const session: LiveSession = {
     id: `live_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
@@ -362,23 +528,24 @@ async function startLiveQuiz(quiz: Quiz, chatId: number, timerSeconds: number) {
     status: "running",
     currentQuestionIndex: 0,
     scores: {},
+    pollMap: {},
     createdAt: now,
     updatedAt: now
   };
-  const store = await getBotStore();
   await store.saveLiveSession(session);
   await sendMessage(chatId, `Starting live test: <b>${escapeHtml(quiz.title)}</b>\nQuestions: ${quiz.questions.length}\nTimer: ${timerSeconds}s`);
   await sendQuestionAndScheduleNext(session, quiz);
 }
 
 async function sendQuestionAndScheduleNext(session: LiveSession, quiz: Quiz) {
+  if (session.status !== "running") return;
   const question = quiz.questions[session.currentQuestionIndex];
   if (!question) {
     await finishLiveQuiz(session, quiz);
     return;
   }
   const correctIndex = question.options.findIndex((option) => option.key === question.correctOption);
-  await sendQuizPoll(
+  const sent = await sendQuizPoll(
     session.chatId,
     `Q${session.currentQuestionIndex + 1}/${quiz.questions.length}. ${question.text}`.slice(0, 300),
     question.options.map((option) => option.text.slice(0, 100)),
@@ -386,10 +553,21 @@ async function sendQuestionAndScheduleNext(session: LiveSession, quiz: Quiz) {
     session.timerSeconds,
     question.explanation?.slice(0, 200)
   );
+  const store = await getBotStore();
+  const mappedSession = {
+    ...session,
+    pollMap: {
+      ...(session.pollMap || {}),
+      [sent.poll.id]: { questionIndex: session.currentQuestionIndex, correctOptionId: Math.max(0, correctIndex) }
+    },
+    updatedAt: new Date().toISOString()
+  };
+  await store.saveLiveSession(mappedSession);
 
   const nextTimer = setTimeout(async () => {
-    const store = await getBotStore();
-    const updated = { ...session, currentQuestionIndex: session.currentQuestionIndex + 1, updatedAt: new Date().toISOString() };
+    const latest = await store.getLiveSession(session.id);
+    if (!latest || latest.status !== "running") return;
+    const updated = { ...latest, currentQuestionIndex: latest.currentQuestionIndex + 1, updatedAt: new Date().toISOString() };
     await store.saveLiveSession(updated);
     await sendQuestionAndScheduleNext(updated, quiz);
   }, session.timerSeconds * 1000 + 2500);
@@ -398,17 +576,32 @@ async function sendQuestionAndScheduleNext(session: LiveSession, quiz: Quiz) {
 
 async function finishLiveQuiz(session: LiveSession, quiz: Quiz) {
   const store = await getBotStore();
-  await store.saveLiveSession({ ...session, status: "finished", updatedAt: new Date().toISOString() });
+  const latest = (await store.getLiveSession(session.id)) || session;
+  const finished = { ...latest, status: "finished" as const, updatedAt: new Date().toISOString() };
+  await store.saveLiveSession(finished);
   const timer = activeTimers.get(session.id);
   if (timer) clearTimeout(timer);
   activeTimers.delete(session.id);
 
   await sendMessage(
     session.chatId,
-    `Test complete: <b>${escapeHtml(quiz.title)}</b>\n\nFinal leaderboard automatic scoring hook next iteration me poll_answer updates se connect hoga.\nHTML/PDF export bhej raha hoon.`
+    `Test complete: <b>${escapeHtml(quiz.title)}</b>\n\n${buildLeaderboard(finished)}\n\nHTML/PDF export bhej raha hoon.`
   );
   await deliverExport(session.chatId, quiz, "html");
   await deliverExport(session.chatId, quiz, "pdf");
+}
+
+function buildLeaderboard(session: LiveSession) {
+  const rows = Object.values(session.scores)
+    .sort((a, b) => b.correct - a.correct || a.total - b.total)
+    .slice(0, 20);
+  if (rows.length === 0) {
+    return "<b>Leaderboard</b>\nAbhi koi scored answer record nahi hua.";
+  }
+  return [
+    "<b>Final Leaderboard</b>",
+    ...rows.map((row, index) => `${index + 1}. ${escapeHtml(row.name)} - ${row.correct}/${row.total}`)
+  ].join("\n");
 }
 
 async function deliverExport(chatId: number, quiz: Quiz, kind: "html" | "pdf") {
@@ -443,9 +636,14 @@ function buildHelpText() {
     "/starttest - test name dekar group live quiz start",
     "/schedule - scheduled quiz flow",
     "/pause /resume /stop /fast /slow - live controls",
+    "/leaderboard - current live test score",
     "",
     "<b>Testbook</b>",
     "/testbook - exam name, test name, then Live Test ya Same Testbook Format",
+    "/testbookqueue - large safe batch import queue",
+    "/importstatus - import queue status",
+    "/runimport - due import job process",
+    "/pauseimport /resumeimport /cancelimport job_id - queue controls",
     "",
     "<b>AI</b>",
     "/ai - AI se full/subject paper draft generate",
