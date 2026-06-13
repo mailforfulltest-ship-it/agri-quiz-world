@@ -9,7 +9,8 @@ export const dynamic = "force-dynamic";
 export async function POST(request: Request) {
   const { webhookSecret } = getBotConfig();
   const receivedSecret = request.headers.get("x-telegram-bot-api-secret-token") || "";
-  if (webhookSecret && receivedSecret !== webhookSecret) {
+  const allowedSecrets = new Set([webhookSecret, sanitizeTelegramSecret(webhookSecret)].filter(Boolean));
+  if (webhookSecret && !allowedSecrets.has(receivedSecret)) {
     return NextResponse.json({ error: "Invalid Telegram webhook secret." }, { status: 401 });
   }
 
@@ -20,4 +21,8 @@ export async function POST(request: Request) {
 
 export async function GET() {
   return NextResponse.json({ ok: true, route: "telegram-webhook" });
+}
+
+function sanitizeTelegramSecret(value: string) {
+  return value.replace(/[^A-Za-z0-9_-]/g, "_");
 }

@@ -8,9 +8,10 @@ This document describes the current bot architecture and the next production ste
 
 1. Add the bot to a Telegram group.
 2. Make the bot an admin.
-3. Send `/addgroup` inside that group.
-4. Reply with the exam/category name.
-5. The group is saved in MongoDB and appears in `/mygroups`.
+3. Copy the group chat ID.
+4. In bot DM, send `/addgroup -1001234567890`.
+5. Reply with the exam/category name.
+6. The group is saved in MongoDB and appears in `/mygroups`.
 
 ### Start Saved Test Live
 
@@ -26,7 +27,10 @@ This document describes the current bot architecture and the next production ste
 1. Send `/testbook`.
 2. Reply with exam name.
 3. Reply with Testbook test name.
-4. Bot imports a draft quiz through the Testbook adapter.
+4. Choose source:
+   - Paste copied authorized test content
+   - Create AI/draft test
+   - Save empty shell
 5. Bot asks:
    - Live Test
    - Same Testbook Format
@@ -34,7 +38,7 @@ This document describes the current bot architecture and the next production ste
 6. Live Test asks for group and timer.
 7. Same Testbook Format sends playable HTML and PDF exports.
 
-The current `lib/bot/testbook.ts` file is a safe adapter boundary. Connect it to an official export/API or a user-authorized session importer before using paid platform content in production.
+The current `lib/bot/testbook.ts` parser supports pasted/copied MCQ text. This avoids depending on an official API. Use only content you are authorized to access.
 
 ### AI Generator
 
@@ -80,6 +84,7 @@ curl -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setWebhook" \
 - `/help`
 - `/addgroup`
 - `/mygroups`
+- `/removegroup`
 - `/testbook`
 - `/testbookqueue`
 - `/importstatus`

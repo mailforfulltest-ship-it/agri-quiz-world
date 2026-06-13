@@ -47,6 +47,10 @@ function createMemoryStore() {
     async getGroup(chatId: number) {
       return groups.get(chatId) || null;
     },
+    async removeGroup(ownerTelegramId: number, chatId: number) {
+      const group = groups.get(chatId);
+      if (group?.ownerTelegramId === ownerTelegramId) groups.delete(chatId);
+    },
     async saveQuiz(quiz: Quiz) {
       quizzes.set(quiz.id, quiz);
     },
@@ -152,6 +156,9 @@ export async function getBotStore() {
     },
     async getGroup(chatId: number) {
       return groups.findOne({ chatId }, { projection: { _id: 0 } });
+    },
+    async removeGroup(ownerTelegramId: number, chatId: number) {
+      await groups.deleteOne({ ownerTelegramId, chatId });
     },
     async saveQuiz(quiz: Quiz) {
       await quizzes.updateOne({ id: quiz.id }, { $set: quiz }, { upsert: true });

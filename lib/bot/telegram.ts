@@ -82,6 +82,19 @@ export async function answerCallbackQuery(callbackQueryId: string, text?: string
   });
 }
 
+export async function getChat(chatId: number) {
+  return telegramApi<{ id: number; title?: string; username?: string; type: string }>("getChat", {
+    chat_id: chatId
+  });
+}
+
+export async function getChatMember(chatId: number, userId: number) {
+  return telegramApi<{ status: string }>("getChatMember", {
+    chat_id: chatId,
+    user_id: userId
+  });
+}
+
 export async function setWebhook(url: string, secretToken: string) {
   return telegramApi("setWebhook", {
     url,

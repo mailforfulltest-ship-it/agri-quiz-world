@@ -3,8 +3,8 @@ import { isAdmin } from "./env";
 import { buildQuizHtml, buildSimplePdf } from "./exports";
 import { createTestbookImportJob, formatImportJob, parseScheduleChoice, processDueImportJob } from "./import-queue";
 import { getBotStore } from "./store";
-import { answerCallbackQuery, sendDocument, sendMessage, sendQuizPoll } from "./telegram";
-import { importTestbookQuiz } from "./testbook";
+import { answerCallbackQuery, getChat, sendDocument, sendMessage, sendQuizPoll } from "./telegram";
+import { createTestbookQuizFromText, importTestbookQuiz } from "./testbook";
 import type { BotGroup, LiveSession, Quiz, TelegramCallbackQuery, TelegramMessage, TelegramPollAnswer, TelegramUpdate, UserState } from "./types";
 
 const activeTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -37,6 +37,21 @@ async function handleMessage(message: TelegramMessage) {
   const state = await store.getState(userId);
   if (!state) return;
 
+  if (state.mode === "add_group_id") {
+    const chatId = Number(text);
+    if (!Number.isFinite(chatId)) {
+      await sendMessage(message.chat.id, "Valid group chat ID bhejiye. Example: <code>-1001234567890</code>");
+      return;
+    }
+    const title = await resolveGroupTitle(chatId);
+    await store.setState(updateState(userId, "add_group_exam", { chatId, title }));
+    await sendMessage(
+      message.chat.id,
+      `Group detected: <b>${escapeHtml(title)}</b>\nAb is group ka exam/category bhejiye. Example: UP AGTA`
+    );
+    return;
+  }
+
   if (state.mode === "add_group_exam") {
     const chatId = Number(state.data.chatId);
     const title = String(state.data.title || "Telegram Group");
@@ -65,21 +80,31 @@ async function handleMessage(message: TelegramMessage) {
   }
 
   if (state.mode === "testbook_name") {
-    const exam = String(state.data.exam || "");
-    const quiz = await importTestbookQuiz({ ownerTelegramId: userId, exam, testName: text });
-    await store.saveQuiz(quiz);
-    await store.setState(updateState(userId, "testbook_mode", { quizId: quiz.id }));
+    await store.setState(updateState(userId, "testbook_source", { ...state.data, testName: text }));
     await sendMessage(
       message.chat.id,
-      `Imported draft ready: <b>${escapeHtml(quiz.title)}</b>\nAb mode choose karein:`,
+      `Test selected: <b>${escapeHtml(text)}</b>\nSource choose karein:`,
       {
         inline_keyboard: [
-          [{ text: "Live Test", callback_data: "mode:live" }],
-          [{ text: "Same Testbook Format", callback_data: "mode:html" }],
-          [{ text: "Save to Question Bank", callback_data: "mode:save" }]
+          [{ text: "Paste Copied Test Content", callback_data: "tbsource:paste" }],
+          [{ text: "Create AI/Draft Test", callback_data: "tbsource:draft" }],
+          [{ text: "Save Empty Shell", callback_data: "tbsource:shell" }]
         ]
       }
     );
+    return;
+  }
+
+  if (state.mode === "testbook_paste_content") {
+    const quiz = createTestbookQuizFromText({
+      ownerTelegramId: userId,
+      exam: String(state.data.exam || ""),
+      testName: String(state.data.testName || "Testbook Test"),
+      content: text
+    });
+    await store.saveQuiz(quiz);
+    await store.setState(updateState(userId, "testbook_mode", { quizId: quiz.id }));
+    await askImportedQuizMode(message.chat.id, quiz);
     return;
   }
 
@@ -180,7 +205,23 @@ async function handleCommand(message: TelegramMessage, command: string, fullText
 
   if (command === "/addgroup") {
     if (message.chat.type === "private") {
-      await sendMessage(message.chat.id, "Bot ko group me add karke admin banaiye, phir group me /addgroup command bhejiye.");
+      const chatIdText = fullText.replace(/^\/addgroup/i, "").trim();
+      if (chatIdText) {
+        const chatId = Number(chatIdText);
+        if (!Number.isFinite(chatId)) {
+          await sendMessage(message.chat.id, "Usage: <code>/addgroup -1001234567890</code>");
+          return;
+        }
+        const title = await resolveGroupTitle(chatId);
+        await store.setState(updateState(userId, "add_group_exam", { chatId, title }));
+        await sendMessage(message.chat.id, `Group detected: <b>${escapeHtml(title)}</b>\nExam/category bhejiye.`);
+        return;
+      }
+      await store.setState(updateState(userId, "add_group_id", {}));
+      await sendMessage(
+        message.chat.id,
+        "Bot ko group me add karke admin banaiye, phir group chat ID bhejiye.\nExample: <code>-1001234567890</code>\n\nShortcut: <code>/addgroup -1001234567890</code>"
+      );
       return;
     }
     await store.setState(
@@ -200,6 +241,17 @@ async function handleCommand(message: TelegramMessage, command: string, fullText
             .join("\n\n")
         : "Abhi koi group linked nahi hai. Group me /addgroup bhejiye."
     );
+    return;
+  }
+
+  if (command === "/removegroup") {
+    const chatId = Number(fullText.replace(/^\/removegroup/i, "").trim());
+    if (!Number.isFinite(chatId)) {
+      await sendMessage(message.chat.id, "Usage: <code>/removegroup -1001234567890</code>");
+      return;
+    }
+    await store.removeGroup(userId, chatId);
+    await sendMessage(message.chat.id, `Group removed if it was linked: <code>${chatId}</code>`);
     return;
   }
 
@@ -408,6 +460,38 @@ async function handleCallback(callback: TelegramCallbackQuery) {
 
   if (!state) return;
 
+  if (data === "tbsource:paste") {
+    await store.setState(updateState(userId, "testbook_paste_content", state.data));
+    await sendMessage(
+      chatId,
+      [
+        "Copied/authorized Testbook content paste karein.",
+        "",
+        "Supported format:",
+        "Q1. Question text",
+        "A. Option A",
+        "B. Option B",
+        "C. Option C",
+        "D. Option D",
+        "Answer: A",
+        "Explanation: optional"
+      ].join("\n")
+    );
+    return;
+  }
+
+  if (data === "tbsource:draft" || data === "tbsource:shell") {
+    const quiz = await importTestbookQuiz({
+      ownerTelegramId: userId,
+      exam: String(state.data.exam || ""),
+      testName: String(state.data.testName || "Testbook Test")
+    });
+    await store.saveQuiz(quiz);
+    await store.setState(updateState(userId, "testbook_mode", { quizId: quiz.id }));
+    await askImportedQuizMode(chatId, quiz);
+    return;
+  }
+
   if (data === "mode:html") {
     const quiz = await store.getQuiz(String(state.data.quizId || ""));
     if (!quiz) return;
@@ -509,6 +593,29 @@ async function askTimer(chatId: number) {
       ]
     ]
   });
+}
+
+async function askImportedQuizMode(chatId: number, quiz: Quiz) {
+  await sendMessage(
+    chatId,
+    `Imported draft ready: <b>${escapeHtml(quiz.title)}</b>\nQuestions: ${quiz.questions.length}\nAb output mode choose karein:`,
+    {
+      inline_keyboard: [
+        [{ text: "Live Test", callback_data: "mode:live" }],
+        [{ text: "Same Testbook Format HTML + PDF", callback_data: "mode:html" }],
+        [{ text: "Save to Question Bank", callback_data: "mode:save" }]
+      ]
+    }
+  );
+}
+
+async function resolveGroupTitle(chatId: number) {
+  try {
+    const chat = await getChat(chatId);
+    return chat.title || chat.username || `Group ${chatId}`;
+  } catch {
+    return `Group ${chatId}`;
+  }
 }
 
 async function startLiveQuiz(quiz: Quiz, chatId: number, timerSeconds: number) {
@@ -629,8 +736,9 @@ function buildHelpText() {
     "<b>Agri Learning Point Professional Quiz Bot</b>",
     "",
     "<b>Group</b>",
-    "/addgroup - current group ko bot se link karein",
+    "/addgroup group_id - DM se group link karein",
     "/mygroups - linked groups list",
+    "/removegroup group_id - linked group remove",
     "",
     "<b>Live Test</b>",
     "/starttest - test name dekar group live quiz start",
@@ -639,7 +747,7 @@ function buildHelpText() {
     "/leaderboard - current live test score",
     "",
     "<b>Testbook</b>",
-    "/testbook - exam name, test name, then Live Test ya Same Testbook Format",
+    "/testbook - exam name, test name, paste/draft, then Live Test ya Same Testbook Format",
     "/testbookqueue - large safe batch import queue",
     "/importstatus - import queue status",
     "/runimport - due import job process",
